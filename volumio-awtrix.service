@@ -1,0 +1,25 @@
+[Unit]
+Description=Volumio now-playing -> AWTRIX clock bridge
+# Wait for the network; Volumio's own services don't need to be up for us to start.
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=AWTRIX_HOST=192.168.178.185
+# On the Pi, Volumio's REST backend is the Node server on :3000 (nginx :80 isn't
+# bound to localhost), so talk to it directly.
+Environment=VOLUMIO_HOST=localhost:3000
+# Optional tweaks:
+# Environment=SCROLL_SPEED=70
+# Environment=POLL_SECONDS=3
+# Environment=SHOW_WHEN_PAUSED=1
+# Environment=ICON=
+
+ExecStart=/usr/bin/python3 /home/volumio/volumio-awtrix/volumio_awtrix.py
+Restart=always
+RestartSec=5
+User=volumio
+
+[Install]
+WantedBy=multi-user.target
