@@ -7,14 +7,18 @@ Wants=network-online.target
 [Service]
 Type=simple
 Environment=AWTRIX_HOST=192.168.178.185
-# On the Pi, Volumio's REST backend is the Node server on :3000 (nginx :80 isn't
-# bound to localhost), so talk to it directly.
+# On the Pi, Volumio's socket.io backend is the Node server on :3000 (nginx :80
+# isn't bound to localhost), so talk to it directly.
 Environment=VOLUMIO_HOST=localhost:3000
+# Flush stdout so journalctl shows [now playing] lines in real time.
+Environment=PYTHONUNBUFFERED=1
+# Music-note icon (orange ♫) shown left of the text. The 8x8 GIF lives at
+# /ICONS/57230.gif on the clock; the icon id is just the filename.
+Environment=ICON=57230
 # Optional tweaks:
 # Environment=SCROLL_SPEED=70
-# Environment=POLL_SECONDS=3
 # Environment=SHOW_WHEN_PAUSED=1
-# Environment=ICON=
+# Environment=CLEAR_GRACE=5
 
 ExecStart=/usr/bin/python3 /home/volumio/volumio-awtrix/volumio_awtrix.py
 Restart=always

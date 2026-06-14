@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """Bridge Volumio's now-playing state onto an AWTRIX 3 clock (Ulanzi TC001).
 
-Polls Volumio's REST API and pushes the current track to an AWTRIX custom app.
-When playback stops or pauses, the app is cleared so the clock returns to its
-normal rotation.
+Subscribes to Volumio's socket.io push API and pushes the current track to an
+AWTRIX custom app the instant it changes. When playback stops or pauses, the
+app is cleared so the clock returns to its normal rotation.
+
+Volumio speaks socket.io 2.x (Engine.IO v3), so this needs the matching client
+stack: python-socketio 4.6.x + python-engineio 3.x (the current 5.x line will
+not connect to a v2 server). See README.md for the install line.
 
 Config via environment variables (all optional, defaults shown):
 
-    VOLUMIO_HOST   volumio.local      Volumio hostname or IP
+    VOLUMIO_HOST   volumio.local      Volumio host (use localhost:3000 on the Pi)
     AWTRIX_HOST    awtrix.local       AWTRIX clock hostname or IP  <-- set this
     APP_NAME       volumio            name of the AWTRIX custom app
-    POLL_SECONDS   3                  how often to poll Volumio
     SCROLL_SPEED   70                 AWTRIX text scroll speed (lower = faster)
     ICON           (none)             AWTRIX icon id to show, e.g. a music note
     SHOW_WHEN_PAUSED  0               1 = keep showing the track while paused
@@ -20,37 +23,29 @@ Run it directly to test, or install the systemd unit (see README.md).
 
 import os
 import sys
-import time
+import threading
 
 import requests
+import socketio
 
 VOLUMIO_HOST = os.environ.get("VOLUMIO_HOST", "volumio.local")
 AWTRIX_HOST = os.environ.get("AWTRIX_HOST", "awtrix.local")
 APP_NAME = os.environ.get("APP_NAME", "volumio")
-POLL_SECONDS = float(os.environ.get("POLL_SECONDS", "3"))
 SCROLL_SPEED = int(os.environ.get("SCROLL_SPEED", "70"))
 ICON = os.environ.get("ICON", "").strip()
 SHOW_WHEN_PAUSED = os.environ.get("SHOW_WHEN_PAUSED", "0") == "1"
+# Skipping a track makes Volumio briefly report stop/pause before the next song
+# plays. Wait this many seconds of continuous non-playing before clearing the
+# app, so a track change doesn't drop it from the clock's rotation and flash
+# back to the time screen.
+CLEAR_GRACE = float(os.environ.get("CLEAR_GRACE", "5"))
 
-VOLUMIO_STATE_URL = f"http://{VOLUMIO_HOST}/api/v1/getState"
+VOLUMIO_URL = f"http://{VOLUMIO_HOST}"
 AWTRIX_CUSTOM_URL = f"http://{AWTRIX_HOST}/api/custom?name={APP_NAME}"
 
-# Statuses Volumio reports; we treat anything other than these as "show it".
+# Statuses Volumio reports; we treat anything other than these as "clear it".
 PLAYING_STATES = {"play"}
 SHOWABLE_STATES = PLAYING_STATES | ({"pause"} if SHOW_WHEN_PAUSED else set())
-
-
-def get_volumio_state():
-    """Return Volumio's state dict, or None if unreachable/garbage."""
-    try:
-        # Volumio's getState can be slow to answer (several seconds), so be
-        # generous with the timeout.
-        r = requests.get(VOLUMIO_STATE_URL, timeout=12)
-        r.raise_for_status()
-        return r.json()
-    except (requests.RequestException, ValueError) as exc:
-        print(f"[warn] cannot read Volumio: {exc}", file=sys.stderr)
-        return None
 
 
 def format_track(state):
@@ -83,35 +78,105 @@ def _post_awtrix(payload):
         print(f"[warn] cannot reach AWTRIX: {exc}", file=sys.stderr)
 
 
+sio = socketio.Client(reconnection=True, reconnection_delay=2)
+
+# What we believe is on the clock. _synced is False until we've reconciled the
+# clock once (after start and after each reconnect), so a stale app left by a
+# crash gets cleared on the first event. Events arrive on the socket.io thread,
+# but the deferred clear fires on a Timer thread, so guard the state with a lock.
+_state_lock = threading.Lock()
+_last_text = None
+_synced = False
+_clear_timer = None
+_clear_token = 0   # bumped whenever playback resumes, to void an in-flight clear
+
+
+def _do_clear(status, token):
+    """Run by the grace Timer: clear the app unless playback resumed meanwhile."""
+    global _last_text, _synced, _clear_timer
+    with _state_lock:
+        _clear_timer = None
+        if token != _clear_token:
+            return  # a play event arrived during the grace window; keep showing
+        if _last_text is not None or not _synced:
+            clear_app()
+            _last_text = None
+            print(f"[stopped] status={status!r}, cleared")
+        _synced = True
+
+
+def _apply_state(state):
+    """Reflect a Volumio state dict onto the clock (idempotent per-text)."""
+    global _last_text, _synced, _clear_timer, _clear_token
+    status = state.get("status", "")
+    with _state_lock:
+        if status in SHOWABLE_STATES:
+            # Cancel/void any pending clear from a momentary stop between tracks.
+            _clear_token += 1
+            if _clear_timer is not None:
+                _clear_timer.cancel()
+                _clear_timer = None
+            text = format_track(state)
+            # Volumio pushes frequently (e.g. seek ticks); only re-POST when the
+            # line changed so AWTRIX doesn't restart the scroll animation.
+            if text != _last_text or not _synced:
+                push_app(text)
+                _last_text = text
+                print(f"[now playing] {text}")
+            _synced = True
+        elif _clear_timer is None and (_last_text is not None or not _synced):
+            # Defer the clear; if playback resumes within CLEAR_GRACE the timer
+            # is cancelled and the app stays put.
+            _clear_timer = threading.Timer(
+                CLEAR_GRACE, _do_clear, args=(status, _clear_token)
+            )
+            _clear_timer.daemon = True
+            _clear_timer.start()
+
+
+@sio.event
+def connect():
+    print(f"connected to Volumio ({VOLUMIO_URL}); requesting state")
+    sio.emit("getState")
+
+
+@sio.event
+def disconnect():
+    # Leave the last track on the clock; force a re-sync once reconnected.
+    global _synced
+    with _state_lock:
+        _synced = False
+    print("[warn] disconnected from Volumio; will retry", file=sys.stderr)
+
+
+@sio.on("pushState")
+def on_push_state(state):
+    if isinstance(state, dict):
+        _apply_state(state)
+
+
 def main():
     print(
-        f"Volumio->AWTRIX bridge: {VOLUMIO_HOST} -> {AWTRIX_HOST} "
-        f"(app '{APP_NAME}', every {POLL_SECONDS}s)"
+        f"Volumio->AWTRIX bridge (socket.io): {VOLUMIO_HOST} -> {AWTRIX_HOST} "
+        f"(app '{APP_NAME}')"
     )
-    last_text = None      # text currently shown on the clock (None = cleared)
+    # connect() blocks until the first connection succeeds; retry until Volumio
+    # is up (e.g. when both start at boot).
     while True:
-        state = get_volumio_state()
-        if state is not None:
-            status = state.get("status", "")
-            if status in SHOWABLE_STATES:
-                text = format_track(state)
-                # Only re-POST when the line changed, so AWTRIX doesn't restart
-                # the scroll animation on every poll.
-                if text != last_text:
-                    push_app(text)
-                    last_text = text
-                    print(f"[now playing] {text}")
-            else:
-                if last_text is not None:
-                    clear_app()
-                    last_text = None
-                    print(f"[stopped] status={status!r}, cleared")
-        time.sleep(POLL_SECONDS)
+        try:
+            sio.connect(VOLUMIO_URL, transports=["websocket", "polling"])
+            break
+        except socketio.exceptions.ConnectionError as exc:
+            print(f"[warn] cannot connect to Volumio yet: {exc}", file=sys.stderr)
+            threading.Event().wait(3)
+    sio.wait()
 
 
 if __name__ == "__main__":
     try:
         main()
     except KeyboardInterrupt:
+        if sio.connected:
+            sio.disconnect()
         clear_app()
         print("\nbye")
