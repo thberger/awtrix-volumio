@@ -97,7 +97,7 @@ sequenceDiagram
     V-->>B: pushState {status:"stop"}
     B->>B: grace window elapses
     B->>A: POST /api/custom {}
-    Note over A: app removed; clock resumes its rotation
+    Note over A: app removed, clock resumes its rotation
 ```
 
 ## Quick test (from any machine on the LAN)
