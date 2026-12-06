@@ -17,6 +17,8 @@ Config via environment variables (all optional, defaults shown):
     SCROLL_SPEED   70                 AWTRIX text scroll speed (lower = faster)
     ICON           (none)             AWTRIX icon id to show, e.g. a music note
     SHOW_WHEN_PAUSED  0               1 = keep showing the track while paused
+    CLEAR_GRACE    5                  seconds of stop/pause before clearing
+    RESYNC_INTERVAL 30                seconds between clock checks (0 = off)
 
 Run it directly to test, or install the systemd unit (see README.md).
 """
@@ -39,9 +41,15 @@ SHOW_WHEN_PAUSED = os.environ.get("SHOW_WHEN_PAUSED", "0") == "1"
 # app, so a track change doesn't drop it from the clock's rotation and flash
 # back to the time screen.
 CLEAR_GRACE = float(os.environ.get("CLEAR_GRACE", "5"))
+# AWTRIX keeps custom apps in RAM only, so a clock reboot (or a POST that failed
+# while the clock was offline) silently loses the app. Every RESYNC_INTERVAL
+# seconds, compare the clock's app loop with what we want shown and repair it.
+# 0 disables the check.
+RESYNC_INTERVAL = float(os.environ.get("RESYNC_INTERVAL", "30"))
 
 VOLUMIO_URL = f"http://{VOLUMIO_HOST}"
 AWTRIX_CUSTOM_URL = f"http://{AWTRIX_HOST}/api/custom?name={APP_NAME}"
+AWTRIX_LOOP_URL = f"http://{AWTRIX_HOST}/api/loop"
 
 # Statuses Volumio reports; we treat anything other than these as "clear it".
 PLAYING_STATES = {"play"}
@@ -76,6 +84,16 @@ def _post_awtrix(payload):
         r.raise_for_status()
     except requests.RequestException as exc:
         print(f"[warn] cannot reach AWTRIX: {exc}", file=sys.stderr)
+
+
+def _app_on_clock():
+    """True/False if our app is in the clock's loop; None if the clock is unreachable."""
+    try:
+        r = requests.get(AWTRIX_LOOP_URL, timeout=4)
+        r.raise_for_status()
+        return APP_NAME in r.json()
+    except (requests.RequestException, ValueError):
+        return None
 
 
 sio = socketio.Client(reconnection=True, reconnection_delay=2)
@@ -134,6 +152,29 @@ def _apply_state(state):
             _clear_timer.start()
 
 
+def _resync_loop():
+    """Periodically repair drift between what we want shown and the clock.
+
+    Covers a clock reboot (custom apps are not persisted) and POSTs that failed
+    while the clock was offline: either way the bridge would otherwise wait for
+    the next track change, which on webradio may be hours away.
+    """
+    while True:
+        threading.Event().wait(RESYNC_INTERVAL)
+        on_clock = _app_on_clock()
+        if on_clock is None:
+            continue  # clock offline; try again next round
+        with _state_lock:
+            if _clear_timer is not None:
+                continue  # a clear is pending; let it decide
+            if _last_text is not None and not on_clock:
+                push_app(_last_text)
+                print(f"[resync] app missing on clock, re-pushed: {_last_text}")
+            elif _last_text is None and on_clock:
+                clear_app()
+                print("[resync] stale app on clock, cleared")
+
+
 @sio.event
 def connect():
     print(f"connected to Volumio ({VOLUMIO_URL}); requesting state")
@@ -160,6 +201,8 @@ def main():
         f"Volumio->AWTRIX bridge (socket.io): {VOLUMIO_HOST} -> {AWTRIX_HOST} "
         f"(app '{APP_NAME}')"
     )
+    if RESYNC_INTERVAL > 0:
+        threading.Thread(target=_resync_loop, daemon=True).start()
     # connect() blocks until the first connection succeeds; retry until Volumio
     # is up (e.g. when both start at boot).
     while True:

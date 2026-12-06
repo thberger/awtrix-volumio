@@ -68,6 +68,12 @@ bridge talks to one slot, `volumio`, with a single endpoint:
 - `POST /api/custom?name=volumio` with `{}` (empty body) — **removes** the app
   from the rotation, so the clock returns to its normal screens.
 
+AWTRIX keeps custom apps **in RAM only**: a clock reboot drops the app, and a
+POST sent while the clock was offline is simply lost. Because the bridge only
+POSTs when the displayed line changes, it would not notice until the next track
+(hours, on webradio). So every `RESYNC_INTERVAL` seconds it also reads
+`GET /api/loop` and re-pushes the app if it's missing (or clears a stale one).
+
 Two refinements keep it smooth: the bridge only re-POSTs when the *displayed
 line changes* (so AWTRIX doesn't restart the scroll animation on every seek
 tick), and the clear is **debounced** by `CLEAR_GRACE` seconds so the brief
@@ -163,6 +169,7 @@ launches it detached (does not persist across reboots).
 | `ICON`             | (none)         | AWTRIX icon id to show beside the text |
 | `SHOW_WHEN_PAUSED` | `0`            | `1` keeps the track on screen while paused |
 | `CLEAR_GRACE`      | `5`            | Seconds of continuous stop/pause before the app is cleared (rides out track-change gaps) |
+| `RESYNC_INTERVAL`  | `30`           | Seconds between checks of the clock's app loop; re-pushes the app if the clock lost it (reboot, missed POST). `0` disables |
 
 ### Adding an icon
 
